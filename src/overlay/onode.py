@@ -24,7 +24,7 @@ def get_local_ip() -> str:
 
 
 class ONode:
-    def __init__(self, node_id: str, control_port: int, bootstrap_ip: str, bootstrap_port: int, allowed_neighbors: list = None):
+    def __init__(self, node_id: str, control_port: int, bootstrap_ip: str, bootstrap_port: int):
         self.node_id = node_id
         self.control_port = control_port
         self.data_port = control_port + 1
@@ -34,7 +34,7 @@ class ONode:
 
         self.routing_table = RoutingTable(self.node_id)
         self.neighbor_mgr = NeighborManager(
-            self.node_id, "node", self.control_port, self.routing_table, allowed_neighbors
+            self.node_id, "node", self.control_port, self.routing_table
         )
 
         self.udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -58,7 +58,7 @@ class ONode:
 
             if reply and reply.get("type") == MSG_BOOTSTRAP_REPLY:
                 peers = reply.get("peers", [])
-                print(f"[{self.node_id}:ONode] Contactos obtidos do Bootstrap: {len(peers)}")
+                print(f"[{self.node_id}:ONode] Contactos obtidos do Bootstrap: {[p[0] for p in peers]}")
                 self.neighbor_mgr.add_known_contacts(peers)
         except Exception as e:
             print(f"[{self.node_id}:ONode] Aviso: Bootstrapper inacessível ({e})")
@@ -110,7 +110,11 @@ class ONode:
                     print(f"--- Rotas Overlay de {self.node_id} ---")
                     with self.routing_table.lock:
                         for fid, r in self.routing_table.routes.items():
-                            print(f"  Stream: {fid} | Custo RTT: {r.cost:.2f}ms | Pai: {r.parent} | Filhos: {list(r.children)} | Ativo: {r.is_active}")
+                            gp = r.grandparent["id"] if r.grandparent else None
+                            print(
+                                f"  Stream: {fid} | Custo RTT: {r.cost:.2f}ms | Pai: {r.parent} | "
+                                f"Avô: {gp} | Filhos: {list(r.children)} | Ativo: {r.is_active}"
+                            )
                     print("---------------------------------------")
                 elif cmd[0] == "peers":
                     print(f"--- Vizinhos Ativos de {self.node_id} ---")
@@ -160,8 +164,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=5000, help="Porto TCP de controlo")
     parser.add_argument("--bootstrap-ip", required=True, help="IP do Bootstrapper")
     parser.add_argument("--bootstrap-port", type=int, default=9000, help="Porto do Bootstrapper")
-    parser.add_argument("--neighbors", nargs="+", default=None, help="Lista de nós autorizados como vizinhos diretos (ex: --neighbors O1 O2)")
     args = parser.parse_args()
 
-    onode = ONode(args.id, args.port, args.bootstrap_ip, args.bootstrap_port, args.neighbors)
+    onode = ONode(args.id, args.port, args.bootstrap_ip, args.bootstrap_port)
     onode.start()

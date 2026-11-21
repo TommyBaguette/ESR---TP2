@@ -6,7 +6,6 @@ import os
 import time
 import io
 
-# Interface Gráfica / Renderização de Imagem
 try:
     import tkinter as tk
     from PIL import Image, ImageTk
@@ -30,43 +29,47 @@ class StreamClient:
         self.access_node_ip = access_node_ip
         self.access_node_port = access_node_port
         self.data_port = data_port
-        
+
         self.tcp_sock = None
         self.udp_sock = None
         self.running = False
-        
+
         self.known_streams = {}
+        self.grandparents = {}  # {stream_id: {"id", "ip", "port", "role"}}
         self.active_stream = None
-        
+
         self.assembler = FrameAssembler()
         self.frames_received = 0
         self.last_frame_bytes = None
-        
-        # Elementos GUI (Tkinter)
+        self.status_text = "Streams disponíveis: (a aguardar catálogo...)"
+
         self.root = None
         self.img_label = None
+        self.status_label = None
 
     def connect(self) -> bool:
-        print(f"[{self.client_id}] A ligar ao ponto de acesso local ({self.access_node_ip}:{self.access_node_port})...")
+        print(f"[{self.client_id}] A ligar ao ponto de acesso ({self.access_node_ip}:{self.access_node_port})...")
         try:
-            self.tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.tcp_sock.settimeout(4.0)
-            self.tcp_sock.connect((self.access_node_ip, self.access_node_port))
-            self.tcp_sock.settimeout(None)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(4.0)
+            sock.connect((self.access_node_ip, self.access_node_port))
+            sock.settimeout(None)
 
-            send_msg(self.tcp_sock, {
+            send_msg(sock, {
                 "type": MSG_HELLO,
                 "node_id": self.client_id,
                 "role": "client",
-                "control_port": 0  # Cliente não atua como servidor TCP
+                "control_port": 0
             })
 
-            reply = recv_msg(self.tcp_sock)
+            reply = recv_msg(sock)
             if reply and reply.get("type") == MSG_HELLO_ACK:
+                self.tcp_sock = sock
                 print(f"[{self.client_id}] Conectado com sucesso ao nó de acesso!")
                 return True
             elif reply and reply.get("type") == MSG_HELLO_REJECT:
                 print(f"[{self.client_id}] Ligação rejeitada: {reply.get('reason')}")
+                sock.close()
                 return False
         except Exception as e:
             print(f"[{self.client_id}] Falha ao contactar nó de acesso: {e}")
@@ -79,25 +82,57 @@ class StreamClient:
             return
 
         print(f"[{self.client_id}] A subscrever stream {stream_id}...")
-        send_msg(self.tcp_sock, {
-            "type": MSG_JOIN_STREAM,
-            "flow_id": stream_id,
-            "requester_id": self.client_id
-        })
+        self.assembler = FrameAssembler()
         self.active_stream = stream_id
         self.frames_received = 0
+        try:
+            send_msg(self.tcp_sock, {
+                "type": MSG_JOIN_STREAM,
+                "flow_id": stream_id,
+                "requester_id": self.client_id
+            })
+        except Exception as e:
+            print(f"[{self.client_id}] Erro ao enviar JOIN: {e}")
 
     def leave(self):
         if not self.tcp_sock or not self.active_stream:
             return
 
         print(f"[{self.client_id}] A cancelar subscrição de {self.active_stream}...")
-        send_msg(self.tcp_sock, {
-            "type": MSG_LEAVE_STREAM,
-            "flow_id": self.active_stream,
-            "requester_id": self.client_id
-        })
+        try:
+            send_msg(self.tcp_sock, {
+                "type": MSG_LEAVE_STREAM,
+                "flow_id": self.active_stream,
+                "requester_id": self.client_id
+            })
+        except Exception:
+            pass
         self.active_stream = None
+        self.last_frame_bytes = None
+
+    def _try_failover_to_grandparent(self) -> bool:
+        """Tenta ligar-se ao nó avô caso o pai único tenha falhado."""
+        gp = None
+        if self.active_stream and self.active_stream in self.grandparents:
+            gp = self.grandparents[self.active_stream]
+        elif self.grandparents:
+            gp = next(iter(self.grandparents.values()))
+
+        if not gp:
+            return False
+
+        print(
+            f"\n[{self.client_id}] [FAILOVER-AVÔ] Pai inacessível! "
+            f"A religar diretamente ao nó avô {gp['id']} ({gp['ip']}:{gp['port']})..."
+        )
+        self.access_node_ip = gp["ip"]
+        self.access_node_port = gp["port"]
+
+        if self.connect():
+            if self.active_stream:
+                self.join(self.active_stream)
+            return True
+        return False
 
     def _control_listen_loop(self):
         while self.running:
@@ -105,6 +140,8 @@ class StreamClient:
                 msg = recv_msg(self.tcp_sock)
                 if not msg:
                     print(f"\n[{self.client_id}] Desconectado do nó de acesso.")
+                    if self._try_failover_to_grandparent():
+                        continue
                     break
 
                 m_type = msg.get("type")
@@ -112,22 +149,38 @@ class StreamClient:
                     send_msg(self.tcp_sock, {"type": MSG_PONG, "node_id": self.client_id})
 
                 elif m_type == MSG_ROUTING_UPDATE:
-                    routes = msg.get("routes", {})
-                    if set(routes.keys()) != set(self.known_streams.keys()):
-                        self.known_streams = routes
-                        print(f"\n[{self.client_id}] Catálogo atualizado: {list(routes.keys())}")
+                    raw_routes = msg.get("routes", {})
+                    # Filtra apenas streams alcançáveis (custo != None)
+                    available = {k: v for k, v in raw_routes.items() if v is not None}
+
+                    gps = msg.get("grandparents", {})
+                    if gps:
+                        self.grandparents.update(gps)
+
+                    if set(available.keys()) != set(self.known_streams.keys()):
+                        self.known_streams = available
+                        names = sorted(available.keys())
+                        label_str = ", ".join(names) if names else "nenhuma"
+                        self.status_text = f"Streams disponíveis: {label_str}"
+                        print(f"\n[{self.client_id}] {self.status_text}")
                     else:
-                        self.known_streams = routes
+                        self.known_streams = available
 
                 elif m_type == MSG_JOIN_ACK:
-                    print(f"\n[{self.client_id}] Stream {msg.get('flow_id')} ativo! A aguardar pacotes UDP...")
+                    fid = msg.get("flow_id")
+                    gp = msg.get("grandparent")
+                    if gp:
+                        self.grandparents[fid] = gp
+                    print(f"\n[{self.client_id}] Stream {fid} ativo! A aguardar pacotes UDP...")
 
             except Exception:
+                if self.running and self._try_failover_to_grandparent():
+                    continue
                 break
+
         self.running = False
 
     def _udp_receive_loop(self):
-        """Escuta datagramas UDP na porta de dados e remonta os frames JPEG."""
         self.udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.udp_sock.bind(("0.0.0.0", self.data_port))
@@ -147,25 +200,32 @@ class StreamClient:
                         self.frames_received += 1
                         self.last_frame_bytes = jpeg_data
 
-                        if not HAS_GUI and self.frames_received % 25 == 0:
+                        if self.frames_received % 25 == 0:
                             latency_ms = (time.time() - timestamp) * 1000
                             print(f"[{self.client_id}] A reproduzir frame #{frame_num} ({len(jpeg_data)} B, latência est.: {latency_ms:.1f}ms)")
             except Exception:
                 break
 
     def _gui_update_loop(self):
-        """Atualiza a janela Tkinter a ~30 FPS com o último frame JPEG recebido."""
         if not HAS_GUI or not self.root:
             return
 
-        if self.last_frame_bytes:
+        if self.status_label:
+            if self.active_stream:
+                self.status_label.config(text=f"{self.status_text}  |  A ver: {self.active_stream}")
+            else:
+                self.status_label.config(text=self.status_text)
+
+        if self.last_frame_bytes and self.active_stream:
             try:
                 image = Image.open(io.BytesIO(self.last_frame_bytes))
                 tk_img = ImageTk.PhotoImage(image)
-                self.img_label.config(image=tk_img)
+                self.img_label.config(image=tk_img, text="")
                 self.img_label.image = tk_img
             except Exception:
                 pass
+        elif not self.active_stream:
+            self.img_label.config(image="", text=f"{self.status_text}\n\nUsa 'join <stream>' na consola.")
 
         if self.running:
             self.root.after(33, self._gui_update_loop)
@@ -173,8 +233,8 @@ class StreamClient:
     def interactive_cli(self):
         time.sleep(0.5)
         print(f"\n[{self.client_id}] Comandos do leitor:")
-        print("  list          -> Ver canais disponíveis")
-        print("  join <stream> -> Iniciar visualização")
+        print("  list          -> Ver streams disponíveis")
+        print("  join <stream> -> Iniciar visualização (ex: join A)")
         print("  leave         -> Parar visualização\n")
 
         while self.running:
@@ -183,10 +243,8 @@ class StreamClient:
                 if not cmd:
                     continue
                 if cmd[0] == "list":
-                    print(f"--- Streams Disponíveis ---")
-                    for s_id in self.known_streams.keys():
-                        print(f"  > {s_id}")
-                    print("---------------------------")
+                    names = sorted(self.known_streams.keys())
+                    print(f"Streams disponíveis: {', '.join(names) if names else '(nenhuma)'}")
                 elif cmd[0] == "join" and len(cmd) > 1:
                     self.join(cmd[1])
                 elif cmd[0] == "leave":
@@ -203,29 +261,43 @@ class StreamClient:
         threading.Thread(target=self._udp_receive_loop, daemon=True).start()
         threading.Thread(target=self.interactive_cli, daemon=True).start()
 
-        # Se tiver interface gráfica disponível (Display X11 ativo no CORE), abre a janela do vídeo
-        if HAS_GUI and os.environ.get("DISPLAY"):
+        gui_started = False
+        if HAS_GUI:
+            if not os.environ.get("DISPLAY"):
+                os.environ["DISPLAY"] = ":0"
             try:
                 self.root = tk.Tk()
                 self.root.title(f"Reprodutor OTT - {self.client_id}")
-                self.root.geometry("400x320")
-                self.img_label = tk.Label(self.root, text=f"À espera de subscrição no nó {self.client_id}...")
+                self.root.geometry("420x350")
+
+                self.status_label = tk.Label(self.root, text=self.status_text, pady=6)
+                self.status_label.pack(fill="x")
+
+                self.img_label = tk.Label(self.root, text="A aguardar subscrição...")
                 self.img_label.pack(expand=True, fill="both")
-                
+
+                gui_started = True
                 self.root.after(33, self._gui_update_loop)
                 self.root.mainloop()
             except Exception as e:
                 print(f"[{self.client_id}] Aviso: GUI indisponível ({e}). A operar em modo consola.")
-        else:
-            print(f"[{self.client_id}] Sem servidor gráfico (DISPLAY). A operar em modo consola.")
+
+        if not gui_started:
             while self.running:
                 time.sleep(1)
 
+        self.running = False
         self.leave()
         if self.tcp_sock:
-            self.tcp_sock.close()
+            try:
+                self.tcp_sock.close()
+            except Exception:
+                pass
         if self.udp_sock:
-            self.udp_sock.close()
+            try:
+                self.udp_sock.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

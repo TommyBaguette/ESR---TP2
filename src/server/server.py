@@ -186,7 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--bootstrap-port", type=int, default=9000, help="Porto do Bootstrapper")
     parser.add_argument(
         "--stream", nargs="+", required=True,
-        help="Mapeamento de streams no formato ID=ficheiro (ex: S1:A=movie.Mjpeg)"
+        help="Mapeamento de streams no formato NOME=ficheiro (ex: A=media/movie.Mjpeg B=media/movie.Mjpeg)"
     )
     args = parser.parse_args()
 
