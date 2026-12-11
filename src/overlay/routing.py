@@ -1,8 +1,10 @@
 import threading
 from typing import Dict, Set, Optional, Tuple, NamedTuple
 
-# Margem de histerese: nova rota só é adotada se for pelo menos 15% melhor
-HYSTERESIS_FACTOR = 0.85
+# Margens de histerese para evitar oscilações por jitter de CPU/Docker
+HYSTERESIS_FACTOR = 0.85       # Novo pai tem de ser >= 15% mais rápido
+MIN_SWITCH_GAIN_MS = 4.0       # Novo pai tem de poupar pelo menos 4ms (1 salto = 5ms)
+MIN_COST_DELTA_MS = 10.0       # Variação mínima no mesmo pai para propagar update
 
 
 class RouteUpdateResult(NamedTuple):
@@ -15,7 +17,7 @@ class RouteUpdateResult(NamedTuple):
 class RouteEntry:
     def __init__(self, flow_id: str, cost: float, parent: Optional[str]):
         self.flow_id = flow_id
-        self.cost = cost                        # Custo acumulado em RTT (ms)
+        self.cost = cost                        # Custo acumulado (RTT + saltos)
         self.parent = parent                    # Vizinho a montante atual
         self.children: Set[str] = set()         # Vizinhos a jusante subscritos
         self.is_active = False                  # True se houver filhos a consumir
@@ -36,23 +38,28 @@ class RoutingTable:
             self.routes[flow_id] = entry
 
     def set_grandparent(self, flow_id: str, gp_info: Optional[dict]):
-        """Guarda o contacto do avô apenas se existir no máximo 1 pai candidato."""
+        """Guarda o contacto do avô apenas se existir no máximo 1 pai candidato e gp_info for válido."""
         with self.lock:
             entry = self.routes.get(flow_id)
             if not entry:
                 return
             if len(entry.candidates) <= 1 and gp_info:
                 entry.grandparent = gp_info
-            elif len(entry.candidates) > 1:
+            else:
                 entry.grandparent = None
 
-    def update_route(self, flow_id: str, cost_via_neighbor: Optional[float], neighbor_id: str) -> RouteUpdateResult:
+    def update_route(
+        self,
+        flow_id: str,
+        cost_via_neighbor: Optional[float],
+        neighbor_id: str,
+        is_backup_neighbor: bool = False,
+        current_parent_is_backup: bool = False
+    ) -> RouteUpdateResult:
         """
-        Avalia o vetor de distâncias com métrica de RTT e histerese.
-        cost_via_neighbor=None indica que o vizinho perdeu acesso ao fluxo.
+        Avalia o vetor de distâncias com métrica combinada (RTT + saltos) e histerese.
         """
         with self.lock:
-            # Vizinho perdeu a rota para este fluxo
             if cost_via_neighbor is None or cost_via_neighbor == float("inf"):
                 entry = self.routes.get(flow_id)
                 if not entry or (entry.cost == 0.0 and entry.parent is None):
@@ -96,15 +103,27 @@ class RoutingTable:
                 current.cost = cost_via_neighbor
                 return RouteUpdateResult(True, current.is_active, None, neighbor_id)
 
-            # Caso 1: Atualização vinda do pai atual (ignora micro-oscilações <= 2.0ms)
+            # Caso 1: Atualização vinda do pai atual (ignora jitter normal de CPU/Docker)
             if current.parent == neighbor_id:
-                if abs(current.cost - cost_via_neighbor) > 2.0:
+                threshold = max(MIN_COST_DELTA_MS, current.cost * 0.25)
+                if abs(current.cost - cost_via_neighbor) > threshold:
                     current.cost = cost_via_neighbor
-                    return RouteUpdateResult(True, False, None, None)
+                    return RouteUpdateResult(True, False, neighbor_id, neighbor_id)
                 return RouteUpdateResult(False, False, None, None)
 
-            # Caso 2: Novo candidato a pai (aplica histerese de 15%)
-            if cost_via_neighbor < (current.cost * HYSTERESIS_FACTOR):
+            # Caso 1.5: Regresso de ligação normal enquanto usa ligação temporária de backup
+            if current_parent_is_backup and not is_backup_neighbor:
+                old_parent = current.parent
+                current.cost = cost_via_neighbor
+                current.parent = neighbor_id
+                needs_switch = current.is_active and (old_parent is not None)
+                return RouteUpdateResult(True, needs_switch, old_parent, neighbor_id)
+
+            # Caso 2: Novo candidato a pai (exige ganho >= 15% e >= 4ms)
+            if (
+                cost_via_neighbor < (current.cost * HYSTERESIS_FACTOR)
+                and (current.cost - cost_via_neighbor) > MIN_SWITCH_GAIN_MS
+            ):
                 old_parent = current.parent
                 current.cost = cost_via_neighbor
                 current.parent = neighbor_id
@@ -149,11 +168,6 @@ class RoutingTable:
             return False, None
 
     def remove_neighbor(self, neighbor_id: str) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], list]:
-        """
-        Remove vizinho caído. Devolve:
-        - prune_actions: podas a propagar a montante
-        - backup_targets: lista de contactos de avô a ativar se o único pai caiu
-        """
         prune_actions = {}
         backup_targets = []
 

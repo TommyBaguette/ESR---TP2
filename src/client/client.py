@@ -146,7 +146,11 @@ class StreamClient:
 
                 m_type = msg.get("type")
                 if m_type == MSG_PING:
-                    send_msg(self.tcp_sock, {"type": MSG_PONG, "node_id": self.client_id})
+                    send_msg(self.tcp_sock, {
+                        "type": MSG_PONG,
+                        "node_id": self.client_id,
+                        "ping_id": msg.get("ping_id")
+                    })
 
                 elif m_type == MSG_ROUTING_UPDATE:
                     raw_routes = msg.get("routes", {})

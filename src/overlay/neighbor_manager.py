@@ -15,6 +15,9 @@ from src.common.protocol import (
 )
 from src.overlay.routing import RoutingTable
 
+# Penalização base por salto no overlay (desempata caminhos com menos saltos sob jitter)
+HOP_COST_MS = 5.0
+
 
 class NeighborManager:
     def __init__(self, node_id: str, role: str, control_port: int, routing_table: RoutingTable):
@@ -28,7 +31,7 @@ class NeighborManager:
         self.lock = threading.Lock()
 
         self.running = False
-        self.ping_timestamps: Dict[str, float] = {}
+        self.ping_seq = 0
 
     def add_known_contacts(self, peers: list):
         """Conecta-se aos vizinhos devolvidos pelo Bootstrapper."""
@@ -40,9 +43,11 @@ class NeighborManager:
             with self.lock:
                 if peer_id in self.active_neighbors:
                     continue
-            threading.Thread(target=self._connect_to_peer, args=(peer_id, ip, port), daemon=True).start()
+            threading.Thread(
+                target=self._connect_to_peer, args=(peer_id, ip, port, False), daemon=True
+            ).start()
 
-    def _connect_to_peer(self, peer_id: str, ip: str, port: int):
+    def _connect_to_peer(self, peer_id: str, ip: str, port: int, is_backup: bool = False):
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(4.0)
@@ -53,14 +58,16 @@ class NeighborManager:
                 "type": MSG_HELLO,
                 "node_id": self.node_id,
                 "role": self.role,
-                "control_port": self.control_port
+                "control_port": self.control_port,
+                "is_backup": is_backup
             })
 
             reply = recv_msg(sock)
             if reply and reply.get("type") == MSG_HELLO_ACK:
                 peer_role = reply.get("role", "node")
-                self._register_neighbor(peer_id, sock, (ip, port), peer_role)
-                print(f"[{self.node_id}:{self.role}] Vizinhança estabelecida com {peer_id} ({peer_role} em {ip}:{port}).")
+                self._register_neighbor(peer_id, sock, (ip, port), peer_role, is_backup=is_backup)
+                tag = " (emergência/avô)" if is_backup else ""
+                print(f"[{self.node_id}:{self.role}] Vizinhança estabelecida{tag} com {peer_id} ({peer_role} em {ip}:{port}).")
                 self._send_routing_update_to(peer_id)
                 self._listen_to_peer(sock, peer_id)
             else:
@@ -81,6 +88,7 @@ class NeighborManager:
             peer_id = msg.get("node_id")
             peer_role = msg.get("role", "node")
             peer_cport = msg.get("control_port", 0)
+            is_backup = msg.get("is_backup", False)
 
             # Servidores nunca atendem clientes diretamente
             if self.role == "server" and peer_role == "client":
@@ -98,23 +106,35 @@ class NeighborManager:
             })
 
             peer_effective_addr = (addr[0], peer_cport)
-            self._register_neighbor(peer_id, client_sock, peer_effective_addr, peer_role)
-            print(f"[{self.node_id}:{self.role}] Vizinhança aceite com {peer_id} ({peer_role} em {addr[0]}:{peer_cport}).")
+            self._register_neighbor(peer_id, client_sock, peer_effective_addr, peer_role, is_backup=is_backup)
+            tag = " (emergência/avô)" if is_backup else ""
+            print(f"[{self.node_id}:{self.role}] Vizinhança aceite{tag} com {peer_id} ({peer_role} em {addr[0]}:{peer_cport}).")
             self._send_routing_update_to(peer_id)
             self._listen_to_peer(client_sock, peer_id)
 
         except Exception:
             client_sock.close()
 
-    def _register_neighbor(self, peer_id: str, sock: socket.socket, addr: Tuple[str, int], peer_role: str):
+    def _register_neighbor(
+        self,
+        peer_id: str,
+        sock: socket.socket,
+        addr: Tuple[str, int],
+        peer_role: str,
+        is_backup: bool = False
+    ):
         with self.lock:
             self.active_neighbors[peer_id] = {
                 "sock": sock,
                 "addr": addr,
                 "role": peer_role,
-                "rtt": 5.0,
-                "rtt_init": False,
-                "last_seen": time.time()
+                "rtt": 1.0,
+                "rtt_var": 1.0,
+                "pong_count": 0,
+                "is_backup": is_backup,
+                "last_seen": time.time(),
+                "pending_pings": {},
+                "missed_pings": 0
             }
             self.sockets_map[sock] = peer_id
 
@@ -128,6 +148,7 @@ class NeighborManager:
                 with self.lock:
                     if peer_id in self.active_neighbors:
                         self.active_neighbors[peer_id]["last_seen"] = time.time()
+                        self.active_neighbors[peer_id]["missed_pings"] = 0
 
                 self._process_message(msg, peer_id, sock)
             except Exception:
@@ -136,7 +157,7 @@ class NeighborManager:
         self._unregister_neighbor(peer_id, sock)
 
     def _get_grandparent_for_flow(self, flow_id: str, target_role: str) -> Optional[dict]:
-        """Obtém o contacto do pai atual de flow_id para enviar como avô ao filho."""
+        """Obtém o contacto do pai normal atual de flow_id para enviar como avô ao filho."""
         with self.routing_table.lock:
             entry = self.routing_table.routes.get(flow_id)
             parent_id = entry.parent if entry and entry.cost < float("inf") else None
@@ -147,6 +168,9 @@ class NeighborManager:
         with self.lock:
             p_info = self.active_neighbors.get(parent_id)
             if not p_info:
+                return None
+            # Nunca propaga uma ligação temporária de backup como avô (evita bisavós)
+            if p_info.get("is_backup", False):
                 return None
             p_role = p_info.get("role", "node")
             p_ip, p_cport = p_info["addr"]
@@ -159,25 +183,64 @@ class NeighborManager:
 
         return {"id": parent_id, "ip": p_ip, "port": p_cport, "role": p_role}
 
+    def _cleanup_unused_backups(self):
+        """Fecha ligações temporárias de backup quando a rota normal já foi restaurada."""
+        with self.lock:
+            backup_peers = [
+                (pid, pdata["sock"])
+                for pid, pdata in self.active_neighbors.items()
+                if pdata.get("is_backup", False)
+            ]
+        if not backup_peers:
+            return
+
+        with self.routing_table.lock:
+            used_parents = {e.parent for e in self.routing_table.routes.values() if e.parent}
+            used_children = set()
+            for e in self.routing_table.routes.values():
+                used_children.update(e.children)
+
+        for pid, sock in backup_peers:
+            if pid not in used_parents and pid not in used_children:
+                print(f"[{self.node_id}] [BACKUP-AVÔ] Rota normal restaurada. A encerrar ligação temporária com {pid}...")
+                self._unregister_neighbor(pid, sock)
+
     def _process_message(self, msg: dict, peer_id: str, sock: socket.socket):
         m_type = msg.get("type")
 
         if m_type == MSG_PING:
-            send_msg(sock, {"type": MSG_PONG, "node_id": self.node_id})
+            send_msg(sock, {
+                "type": MSG_PONG,
+                "node_id": self.node_id,
+                "ping_id": msg.get("ping_id")
+            })
 
         elif m_type == MSG_PONG:
-            t_send = self.ping_timestamps.get(peer_id)
-            if t_send:
-                instant_rtt = max(0.2, (time.time() - t_send) * 1000.0)
-                with self.lock:
-                    if peer_id in self.active_neighbors:
-                        if not self.active_neighbors[peer_id].get("rtt_init", False):
-                            self.active_neighbors[peer_id]["rtt"] = instant_rtt
-                            self.active_neighbors[peer_id]["rtt_init"] = True
+            ping_id = msg.get("ping_id")
+            now = time.time()
+            with self.lock:
+                pdata = self.active_neighbors.get(peer_id)
+                if pdata:
+                    t_send = pdata["pending_pings"].pop(ping_id, None) if ping_id is not None else None
+                    if ping_id is not None:
+                        pdata["pending_pings"] = {
+                            k: v for k, v in pdata["pending_pings"].items() if k > ping_id
+                        }
+
+                    if t_send is not None:
+                        instant_rtt = max(0.2, (now - t_send) * 1000.0)
+                        pdata["pong_count"] = pdata.get("pong_count", 0) + 1
+                        if pdata["pong_count"] <= 3:
+                            if pdata["pong_count"] == 1:
+                                pdata["rtt"] = instant_rtt
+                            else:
+                                pdata["rtt"] = min(pdata["rtt"], instant_rtt)
+                            pdata["rtt_var"] = pdata["rtt"] / 2.0
                         else:
-                            old_rtt = self.active_neighbors[peer_id]["rtt"]
-                            smooth_rtt = (0.75 * old_rtt) + (0.25 * instant_rtt)
-                            self.active_neighbors[peer_id]["rtt"] = smooth_rtt
+                            srtt = pdata["rtt"]
+                            rttvar = pdata["rtt_var"]
+                            pdata["rtt_var"] = (0.75 * rttvar) + (0.25 * abs(srtt - instant_rtt))
+                            pdata["rtt"] = (0.85 * srtt) + (0.15 * instant_rtt)
 
         elif m_type == MSG_ROUTING_UPDATE:
             if self.role == "server":
@@ -188,23 +251,43 @@ class NeighborManager:
             changed = False
 
             with self.lock:
-                peer_rtt = self.active_neighbors[peer_id]["rtt"] if peer_id in self.active_neighbors else 5.0
+                p_info = self.active_neighbors.get(peer_id)
+                peer_rtt = p_info["rtt"] if p_info else 1.0
+                is_backup_nb = p_info.get("is_backup", False) if p_info else False
 
             for fid, advertised_cost in routes.items():
-                if advertised_cost is None:
-                    total_rtt_cost = None
-                else:
-                    total_rtt_cost = advertised_cost + peer_rtt
+                total_cost = None if advertised_cost is None else (advertised_cost + peer_rtt + HOP_COST_MS)
 
-                result = self.routing_table.update_route(fid, total_rtt_cost, peer_id)
+                with self.routing_table.lock:
+                    cur_entry = self.routing_table.routes.get(fid)
+                    cur_parent = cur_entry.parent if cur_entry else None
+                with self.lock:
+                    cur_parent_is_backup = (
+                        self.active_neighbors.get(cur_parent, {}).get("is_backup", False)
+                        if cur_parent else False
+                    )
 
-                if fid in grandparents and grandparents[fid].get("id") != self.node_id:
-                    self.routing_table.set_grandparent(fid, grandparents[fid])
+                result = self.routing_table.update_route(
+                    fid, total_cost, peer_id,
+                    is_backup_neighbor=is_backup_nb,
+                    current_parent_is_backup=cur_parent_is_backup
+                )
+
+                # Atualiza ou limpa o avô com base no pai ativo atual
+                with self.routing_table.lock:
+                    active_parent = self.routing_table.routes[fid].parent if fid in self.routing_table.routes else None
+                if active_parent == peer_id:
+                    gp = grandparents.get(fid)
+                    if gp and gp.get("id") == self.node_id:
+                        gp = None
+                    self.routing_table.set_grandparent(fid, gp)
 
                 if result.route_changed:
                     changed = True
-                    cost_str = f"{total_rtt_cost:.1f}ms" if total_rtt_cost is not None else "INFINITO"
-                    print(f"[{self.node_id}] [ROTA ATUALIZADA] Stream {fid} via {peer_id} (RTT total: {cost_str})")
+                    if result.old_parent != result.new_parent:
+                        cost_str = f"{total_cost:.1f}ms" if total_cost is not None else "INFINITO"
+                        via_str = result.new_parent if result.new_parent else peer_id
+                        print(f"[{self.node_id}] [ROTA ATUALIZADA] Stream {fid} via {via_str} (custo: {cost_str})")
 
                 if result.needs_switchover:
                     print(f"[{self.node_id}] [SWITCHOVER] Rota de {fid} migrada: {result.old_parent} -> {result.new_parent}")
@@ -223,6 +306,7 @@ class NeighborManager:
 
             if changed:
                 self.broadcast_routing_updates()
+                self._cleanup_unused_backups()
 
         elif m_type == MSG_JOIN_STREAM:
             flow_id = msg.get("flow_id")
@@ -365,7 +449,7 @@ class NeighborManager:
                 print(f"[{self.node_id}] [BACKUP-AVÔ] Único pai ({peer_id}) para {flow_id} caiu. A ligar ao avô {gp_id} ({gp['ip']}:{gp['port']})...")
                 threading.Thread(
                     target=self._connect_to_peer,
-                    args=(gp_id, gp["ip"], gp["port"]),
+                    args=(gp_id, gp["ip"], gp["port"], True),
                     daemon=True
                 ).start()
 
@@ -378,20 +462,41 @@ class NeighborManager:
             dead_peers = []
 
             with self.lock:
+                self.ping_seq += 1
+                seq = self.ping_seq
                 active_list = list(self.active_neighbors.items())
 
             for pid, pdata in active_list:
-                if now - pdata["last_seen"] > 8.0:
-                    dead_peers.append((pid, pdata["sock"]))
-                    continue
+                with self.lock:
+                    if pid not in self.active_neighbors:
+                        continue
+                    srtt_sec = pdata["rtt"] / 1000.0
+                    rttvar_sec = pdata["rtt_var"] / 1000.0
+                    rto_sec = max(3.0, srtt_sec + 4.0 * rttvar_sec)
+                    dead_threshold = max(12.0, rto_sec * 4.0)
 
-                self.ping_timestamps[pid] = now
+                    expired_pings = [
+                        k for k, ts in pdata["pending_pings"].items()
+                        if (now - ts) > rto_sec
+                    ]
+                    pdata["missed_pings"] = len(expired_pings)
+
+                    silence_duration = now - pdata["last_seen"]
+                    if silence_duration > dead_threshold and pdata["missed_pings"] >= 3:
+                        dead_peers.append((pid, pdata["sock"], silence_duration, dead_threshold))
+                        continue
+
+                    pdata["pending_pings"][seq] = now
+                    sock = pdata["sock"]
+
                 try:
-                    send_msg(pdata["sock"], {"type": MSG_PING})
+                    send_msg(sock, {"type": MSG_PING, "ping_id": seq})
                 except Exception:
-                    dead_peers.append((pid, pdata["sock"]))
+                    dead_peers.append((pid, sock, 0.0, 0.0))
 
-            for pid, sock in dead_peers:
+            for pid, sock, silence, thresh in dead_peers:
+                if silence > 0:
+                    print(f"[{self.node_id}] [TIMEOUT ADAPTATIVO] {pid} sem resposta há {silence:.1f}s (limite: {thresh:.1f}s).")
                 self._unregister_neighbor(pid, sock)
 
             self.broadcast_routing_updates()
